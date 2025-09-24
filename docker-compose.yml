@@ -1,0 +1,53 @@
+version: "3.8"
+
+services:
+  app:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    container_name: stats_app
+    volumes:
+      - ./:/var/www
+    depends_on:
+      - mysql
+      - redis
+    networks: [stats]
+
+  nginx:
+    image: nginx:alpine
+    container_name: stats_nginx
+    ports:
+      - "8090:80"
+    volumes:
+      - ./:/var/www
+      - ./docker/nginx.conf:/etc/nginx/conf.d/default.conf
+    depends_on:
+      - app
+    networks: [stats]
+
+  mysql:
+    image: mysql:8.0
+    container_name: stats_mysql
+    environment:
+      MYSQL_ROOT_PASSWORD: root
+      MYSQL_DATABASE: stats_db
+      MYSQL_USER: laravel
+      MYSQL_PASSWORD: secret
+    ports:
+      - "3307:3306"
+    volumes:
+      - mysql_data:/var/lib/mysql
+    networks: [stats]
+
+  redis:
+    image: redis:alpine
+    container_name: stats_redis
+    ports:
+      - "6379:6379"
+    networks: [stats]
+
+networks:
+  stats:
+
+volumes:
+  mysql_data:
