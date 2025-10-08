@@ -35,4 +35,9 @@ return [
         ],
     ],
 
+    'api_football' => [
+        'base' => env('API_FOOTBALL_BASE'),
+        'key'  => env('API_FOOTBALL_KEY'),
+    ],
+    
 ];
