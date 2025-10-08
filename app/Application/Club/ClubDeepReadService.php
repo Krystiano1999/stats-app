@@ -4,10 +4,13 @@ declare(strict_types=1);
 
 namespace App\Application\Club;
 
+use App\Application\Club\Enum\FixtureWindow;
 use App\Infrastructure\ApiFootball\ApiClient;
 use Illuminate\Contracts\Cache\Repository as CacheRepository;
+use Illuminate\Support\Arr;
 use function array_map;
 use function is_numeric;
+use function is_string;
 use function now;
 use function preg_replace;
 use function sprintf;
@@ -15,7 +18,9 @@ use function str_replace;
 
 final class ClubDeepReadService
 {
-    private const CACHE_TTL_DAYS = 1;
+    private const CACHE_PREFIX = 'apifootball:';
+
+    private const FIXTURE_LIMIT = 5;
 
     public function __construct(
         private readonly ApiClient $apiClient,
@@ -29,68 +34,58 @@ final class ClubDeepReadService
      */
     public function buildTeamAggregate(array $teamPayload, int $leagueId, int $season): array
     {
-        $team = $teamPayload['team'] ?? [];
-        $teamId = (int) ($team['id'] ?? 0);
+        $team = (array) Arr::get($teamPayload, 'team', []);
+        $teamId = (int) Arr::get($team, 'id', 0);
+
+        $identity = [
+            'id' => $teamId,
+            'name' => (string) Arr::get($team, 'name', ''),
+            'logo' => Arr::get($team, 'logo'),
+        ];
 
         $snapshot = $this->cache->remember(
-            $this->cacheKey("club:snapshot:{$teamId}:{$leagueId}:{$season}"),
-            now()->addDays(self::CACHE_TTL_DAYS),
+            $this->cacheKey(sprintf('club:snapshot:%d:%d:%d', $teamId, $leagueId, $season)),
+            now()->addDay(),
             function () use ($teamId, $leagueId, $season): array {
                 return [
                     'stats' => $this->fetchTeamStatistics($teamId, $leagueId, $season),
-                    'recent' => $this->fetchFixtures($teamId, $season, true, 5),
-                    'upcoming' => $this->fetchFixtures($teamId, $season, false, 5),
+                    'recent' => $this->fetchFixtures($teamId, $season, FixtureWindow::Recent),
+                    'upcoming' => $this->fetchFixtures($teamId, $season, FixtureWindow::Upcoming),
                 ];
             }
         );
 
-        return [
-            'id' => $teamId,
-            'name' => (string) ($team['name'] ?? ''),
-            'logo' => $team['logo'] ?? null,
-            ...$snapshot,
-        ];
+        return $identity + $snapshot;
     }
 
     /**
      * @return array<int, array<string, mixed>>
      */
-    private function fetchFixtures(int $teamId, int $season, bool $finished, int $limit): array
+    private function fetchFixtures(int $teamId, int $season, FixtureWindow $window): array
     {
-        $cacheKey = $this->cacheKey(
-            sprintf(
-                'club:%d:%d:%s:%d',
-                $teamId,
-                $season,
-                $finished ? 'finished' : 'upcoming',
-                $limit
-            )
-        );
+        $suffix = $window === FixtureWindow::Recent ? 'recent' : 'upcoming';
 
         return $this->cache->remember(
-            $cacheKey,
-            now()->addDays(self::CACHE_TTL_DAYS),
-            function () use ($teamId, $season, $finished, $limit): array {
+            $this->cacheKey(sprintf('club:%d:%d:%s', $teamId, $season, $suffix)),
+            now()->addDay(),
+            function () use ($teamId, $season, $window): array {
                 $query = [
                     'team' => $teamId,
                     'season' => $season,
                 ];
 
-                if ($finished) {
+                if ($window === FixtureWindow::Recent) {
                     $query['status'] = 'FT';
-                    $query['last'] = $limit;
+                    $query['last'] = self::FIXTURE_LIMIT;
                 } else {
-                    $query['status'] = 'NS';
-                    $query['next'] = $limit;
+                    $query['next'] = self::FIXTURE_LIMIT;
                 }
 
                 /** @var array<int, array<string, mixed>> $fixtures */
                 $fixtures = $this->apiClient->get('/fixtures', $query);
 
                 return array_map(
-                    function (array $fixture): array {
-                        return $this->buildFixturePayload($fixture);
-                    },
+                    fn (array $fixture): array => $this->hydrateFixture($fixture),
                     $fixtures
                 );
             }
@@ -103,8 +98,8 @@ final class ClubDeepReadService
     private function fetchTeamStatistics(int $teamId, int $leagueId, int $season): array
     {
         return $this->cache->remember(
-            $this->cacheKey("club:stats:{$teamId}:{$leagueId}:{$season}"),
-            now()->addDays(self::CACHE_TTL_DAYS),
+            $this->cacheKey(sprintf('team:stats:%d:%d:%d', $teamId, $leagueId, $season)),
+            now()->addDay(),
             function () use ($teamId, $leagueId, $season): array {
                 /** @var array<string, mixed> $statistics */
                 $statistics = $this->apiClient->get('/teams/statistics', [
@@ -122,53 +117,43 @@ final class ClubDeepReadService
      * @param array<string, mixed> $fixture
      * @return array<string, mixed>
      */
-    private function buildFixturePayload(array $fixture): array
+    private function hydrateFixture(array $fixture): array
     {
-        $fixtureInfo = $fixture['fixture'] ?? [];
-        $fixtureId = (int) ($fixtureInfo['id'] ?? 0);
-        $league = $fixture['league'] ?? [];
-        $teams = $fixture['teams'] ?? [];
-        $score = $fixture['score']['fulltime'] ?? $fixture['goals'] ?? [];
+        $fixtureInfo = (array) Arr::get($fixture, 'fixture', []);
+        $fixtureId = (int) Arr::get($fixtureInfo, 'id', 0);
+        $teams = (array) Arr::get($fixture, 'teams', []);
+        $league = (array) Arr::get($fixture, 'league', []);
 
         $details = $this->fetchFixtureDetails($fixtureId);
         $statistics = $details['statistics'];
 
-        $home = $teams['home'] ?? [];
-        $away = $teams['away'] ?? [];
-        $homeId = (int) ($home['id'] ?? 0);
-        $awayId = (int) ($away['id'] ?? 0);
+        $homeTeam = (array) Arr::get($teams, 'home', []);
+        $awayTeam = (array) Arr::get($teams, 'away', []);
+        $homeId = (int) Arr::get($homeTeam, 'id', 0);
+        $awayId = (int) Arr::get($awayTeam, 'id', 0);
 
-        $homeStats = $statistics[$homeId] ?? ['possession' => null, 'corners' => null];
-        $awayStats = $statistics[$awayId] ?? ['possession' => null, 'corners' => null];
+        $score = (array) Arr::get($fixture, 'score.fulltime', Arr::get($fixture, 'goals', []));
 
         return [
             'id' => $fixtureId,
-            'date' => $fixtureInfo['date'] ?? null,
-            'round' => $league['round'] ?? null,
-            'status' => $fixtureInfo['status']['long'] ?? null,
+            'date' => Arr::get($fixtureInfo, 'date'),
+            'round' => Arr::get($league, 'round'),
+            'status' => Arr::get($fixtureInfo, 'status.long'),
             'teams' => [
-                'home' => [
-                    'id' => $homeId,
-                    'name' => $home['name'] ?? null,
-                    'logo' => $home['logo'] ?? null,
-                ],
-                'away' => [
-                    'id' => $awayId,
-                    'name' => $away['name'] ?? null,
-                    'logo' => $away['logo'] ?? null,
-                ],
+                'home' => $this->mapFixtureTeam($homeTeam),
+                'away' => $this->mapFixtureTeam($awayTeam),
             ],
             'score' => [
-                'home' => $score['home'] ?? null,
-                'away' => $score['away'] ?? null,
+                'home' => Arr::get($score, 'home'),
+                'away' => Arr::get($score, 'away'),
             ],
             'possession' => [
-                'home' => $homeStats['possession'],
-                'away' => $awayStats['possession'],
+                'home' => $statistics[$homeId]['possession'] ?? null,
+                'away' => $statistics[$awayId]['possession'] ?? null,
             ],
             'corners' => [
-                'home' => $homeStats['corners'],
-                'away' => $awayStats['corners'],
+                'home' => $statistics[$homeId]['corners'] ?? null,
+                'away' => $statistics[$awayId]['corners'] ?? null,
             ],
             'players' => $details['players'],
             'lineups' => $details['lineups'],
@@ -177,39 +162,52 @@ final class ClubDeepReadService
     }
 
     /**
-     * @return array<string, array<int|string, mixed>>
+     * @param array<string, mixed> $team
+     * @return array<string, mixed>
+     */
+    private function mapFixtureTeam(array $team): array
+    {
+        return [
+            'id' => (int) Arr::get($team, 'id', 0),
+            'name' => Arr::get($team, 'name'),
+            'logo' => Arr::get($team, 'logo'),
+        ];
+    }
+
+    /**
+     * @return array<string, mixed>
      */
     private function fetchFixtureDetails(int $fixtureId): array
     {
         return $this->cache->remember(
-            $this->cacheKey("fixture:details:{$fixtureId}"),
-            now()->addDays(self::CACHE_TTL_DAYS),
+            $this->cacheKey(sprintf('fixture:details:%d', $fixtureId)),
+            now()->addDay(),
             function () use ($fixtureId): array {
-                /** @var array<int, mixed> $players */
-                $players = $this->apiClient->get('/fixtures/players', [
+                /** @var array<int, mixed> $playersPayload */
+                $playersPayload = $this->apiClient->get('/fixtures/players', [
                     'fixture' => $fixtureId,
                 ]);
 
-                /** @var array<int, mixed> $statistics */
-                $statistics = $this->apiClient->get('/fixtures/statistics', [
+                /** @var array<int, mixed> $statisticsPayload */
+                $statisticsPayload = $this->apiClient->get('/fixtures/statistics', [
                     'fixture' => $fixtureId,
                 ]);
 
-                /** @var array<int, mixed> $lineups */
-                $lineups = $this->apiClient->get('/fixtures/lineups', [
+                /** @var array<int, mixed> $lineupsPayload */
+                $lineupsPayload = $this->apiClient->get('/fixtures/lineups', [
                     'fixture' => $fixtureId,
                 ]);
 
-                /** @var array<int, mixed> $events */
-                $events = $this->apiClient->get('/fixtures/events', [
+                /** @var array<int, mixed> $eventsPayload */
+                $eventsPayload = $this->apiClient->get('/fixtures/events', [
                     'fixture' => $fixtureId,
                 ]);
 
                 return [
-                    'players' => $this->mapPlayers($players),
-                    'statistics' => $this->mapFixtureStatistics($statistics),
-                    'lineups' => $this->mapLineups($lineups),
-                    'events' => $this->mapEvents($events),
+                    'players' => $this->mapPlayers($playersPayload),
+                    'statistics' => $this->mapFixtureStatistics($statisticsPayload),
+                    'lineups' => $this->mapLineups($lineupsPayload),
+                    'events' => $this->mapEvents($eventsPayload),
                 ];
             }
         );
@@ -224,31 +222,32 @@ final class ClubDeepReadService
         $players = [];
 
         foreach ($playersPayload as $teamBlock) {
-            $team = $teamBlock['team'] ?? [];
-            $teamId = (int) ($team['id'] ?? 0);
-            $teamName = $team['name'] ?? null;
+            $team = (array) Arr::get($teamBlock, 'team', []);
+            $teamId = (int) Arr::get($team, 'id', 0);
+            $teamName = Arr::get($team, 'name');
 
-            foreach ($teamBlock['players'] ?? [] as $playerBlock) {
-                $player = $playerBlock['player'] ?? [];
-                $stats = $playerBlock['statistics'][0] ?? [];
+            foreach ((array) Arr::get($teamBlock, 'players', []) as $playerBlock) {
+                $player = (array) Arr::get($playerBlock, 'player', []);
+                $stats = (array) Arr::get($playerBlock, 'statistics.0', []);
+
                 $players[] = [
                     'team' => [
                         'id' => $teamId,
                         'name' => $teamName,
                     ],
                     'player' => [
-                        'id' => (int) ($player['id'] ?? 0),
-                        'name' => $player['name'] ?? null,
-                        'number' => $player['number'] ?? null,
-                        'position' => $player['position'] ?? null,
+                        'id' => (int) Arr::get($player, 'id', 0),
+                        'name' => Arr::get($player, 'name'),
+                        'number' => Arr::get($player, 'number'),
+                        'position' => Arr::get($player, 'position'),
                     ],
                     'statistics' => [
-                        'minutes' => $stats['games']['minutes'] ?? null,
-                        'fouls_committed' => $stats['fouls']['committed'] ?? null,
-                        'fouls_drawn' => $stats['fouls']['drawn'] ?? null,
-                        'shots_total' => $stats['shots']['total'] ?? null,
-                        'shots_on_target' => $stats['shots']['on'] ?? null,
-                        'yellow_cards' => $stats['cards']['yellow'] ?? null,
+                        'minutes' => Arr::get($stats, 'games.minutes'),
+                        'fouls_committed' => Arr::get($stats, 'fouls.committed'),
+                        'fouls_drawn' => Arr::get($stats, 'fouls.drawn'),
+                        'shots_total' => Arr::get($stats, 'shots.total'),
+                        'shots_on_target' => Arr::get($stats, 'shots.on'),
+                        'yellow_cards' => Arr::get($stats, 'cards.yellow'),
                     ],
                 ];
             }
@@ -266,27 +265,24 @@ final class ClubDeepReadService
         $statistics = [];
 
         foreach ($statisticsPayload as $teamStats) {
-            $team = $teamStats['team'] ?? [];
-            $teamId = (int) ($team['id'] ?? 0);
+            $team = (array) Arr::get($teamStats, 'team', []);
+            $teamId = (int) Arr::get($team, 'id', 0);
+
             $statBucket = [
                 'possession' => null,
                 'corners' => null,
             ];
 
-            foreach ($teamStats['statistics'] ?? [] as $stat) {
-                $type = (string) ($stat['type'] ?? '');
-                $value = $stat['value'] ?? null;
-
-                if ($value === null) {
-                    continue;
-                }
+            foreach ((array) Arr::get($teamStats, 'statistics', []) as $stat) {
+                $type = (string) Arr::get($stat, 'type', '');
+                $value = Arr::get($stat, 'value');
 
                 if ($type === 'Ball Possession') {
-                    $statBucket['possession'] = $this->normalizePercentage($value);
+                    $statBucket['possession'] = $this->parsePercentage($value);
                 }
 
                 if ($type === 'Corner Kicks') {
-                    $statBucket['corners'] = $this->normalizeInteger($value);
+                    $statBucket['corners'] = $this->parseInteger($value);
                 }
             }
 
@@ -303,35 +299,35 @@ final class ClubDeepReadService
     private function mapLineups(array $lineupsPayload): array
     {
         return array_map(
-            static function (array $lineup): array {
+            function (array $lineup): array {
                 return [
                     'team' => [
-                        'id' => (int) ($lineup['team']['id'] ?? 0),
-                        'name' => $lineup['team']['name'] ?? null,
-                        'logo' => $lineup['team']['logo'] ?? null,
+                        'id' => (int) Arr::get($lineup, 'team.id', 0),
+                        'name' => Arr::get($lineup, 'team.name'),
+                        'logo' => Arr::get($lineup, 'team.logo'),
                     ],
                     'coach' => [
-                        'id' => isset($lineup['coach']['id']) ? (int) $lineup['coach']['id'] : null,
-                        'name' => $lineup['coach']['name'] ?? null,
+                        'id' => Arr::get($lineup, 'coach.id') !== null ? (int) Arr::get($lineup, 'coach.id') : null,
+                        'name' => Arr::get($lineup, 'coach.name'),
                     ],
-                    'formation' => $lineup['formation'] ?? null,
+                    'formation' => Arr::get($lineup, 'formation'),
                     'startXI' => array_map(
                         static fn (array $player): array => [
-                            'id' => isset($player['player']['id']) ? (int) $player['player']['id'] : null,
-                            'name' => $player['player']['name'] ?? null,
-                            'number' => $player['player']['number'] ?? null,
-                            'position' => $player['player']['pos'] ?? null,
+                            'id' => Arr::get($player, 'player.id') !== null ? (int) Arr::get($player, 'player.id') : null,
+                            'name' => Arr::get($player, 'player.name'),
+                            'number' => Arr::get($player, 'player.number'),
+                            'position' => Arr::get($player, 'player.pos'),
                         ],
-                        $lineup['startXI'] ?? []
+                        (array) Arr::get($lineup, 'startXI', [])
                     ),
                     'substitutes' => array_map(
                         static fn (array $player): array => [
-                            'id' => isset($player['player']['id']) ? (int) $player['player']['id'] : null,
-                            'name' => $player['player']['name'] ?? null,
-                            'number' => $player['player']['number'] ?? null,
-                            'position' => $player['player']['pos'] ?? null,
+                            'id' => Arr::get($player, 'player.id') !== null ? (int) Arr::get($player, 'player.id') : null,
+                            'name' => Arr::get($player, 'player.name'),
+                            'number' => Arr::get($player, 'player.number'),
+                            'position' => Arr::get($player, 'player.pos'),
                         ],
-                        $lineup['substitutes'] ?? []
+                        (array) Arr::get($lineup, 'substitutes', [])
                     ),
                 ];
             },
@@ -348,22 +344,22 @@ final class ClubDeepReadService
         return array_map(
             static function (array $event): array {
                 return [
-                    'time' => $event['time'] ?? null,
+                    'time' => Arr::get($event, 'time'),
                     'team' => [
-                        'id' => isset($event['team']['id']) ? (int) $event['team']['id'] : null,
-                        'name' => $event['team']['name'] ?? null,
+                        'id' => Arr::get($event, 'team.id') !== null ? (int) Arr::get($event, 'team.id') : null,
+                        'name' => Arr::get($event, 'team.name'),
                     ],
                     'player' => [
-                        'id' => isset($event['player']['id']) ? (int) $event['player']['id'] : null,
-                        'name' => $event['player']['name'] ?? null,
+                        'id' => Arr::get($event, 'player.id') !== null ? (int) Arr::get($event, 'player.id') : null,
+                        'name' => Arr::get($event, 'player.name'),
                     ],
                     'assist' => [
-                        'id' => isset($event['assist']['id']) ? (int) $event['assist']['id'] : null,
-                        'name' => $event['assist']['name'] ?? null,
+                        'id' => Arr::get($event, 'assist.id') !== null ? (int) Arr::get($event, 'assist.id') : null,
+                        'name' => Arr::get($event, 'assist.name'),
                     ],
-                    'type' => $event['type'] ?? null,
-                    'detail' => $event['detail'] ?? null,
-                    'comments' => $event['comments'] ?? null,
+                    'type' => Arr::get($event, 'type'),
+                    'detail' => Arr::get($event, 'detail'),
+                    'comments' => Arr::get($event, 'comments'),
                 ];
             },
             $eventsPayload
@@ -372,10 +368,10 @@ final class ClubDeepReadService
 
     private function cacheKey(string $key): string
     {
-        return "apifootball:" . $key;
+        return self::CACHE_PREFIX . $key;
     }
 
-    private function normalizePercentage(mixed $value): ?float
+    private function parsePercentage(mixed $value): ?float
     {
         if (is_numeric($value)) {
             return (float) $value;
@@ -391,7 +387,7 @@ final class ClubDeepReadService
         return null;
     }
 
-    private function normalizeInteger(mixed $value): ?int
+    private function parseInteger(mixed $value): ?int
     {
         if (is_numeric($value)) {
             return (int) $value;

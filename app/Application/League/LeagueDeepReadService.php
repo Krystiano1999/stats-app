@@ -9,10 +9,11 @@ use App\Infrastructure\ApiFootball\ApiClient;
 use Illuminate\Contracts\Cache\Repository as CacheRepository;
 use function array_map;
 use function now;
+use function sprintf;
 
 final class LeagueDeepReadService
 {
-    private const CACHE_TTL_DAYS = 1;
+    private const CACHE_PREFIX = 'apifootball:';
 
     public function __construct(
         private readonly ApiClient $apiClient,
@@ -24,12 +25,12 @@ final class LeagueDeepReadService
     /**
      * @return array<string, mixed>
      */
-    public function fetch(int $leagueId = 140, int $season = 2025): array
+    public function fetch(int $leagueId = 140, int $season = 2025, string $leagueName = 'La Liga'): array
     {
         return $this->cache->remember(
-            $this->cacheKey("league:{$leagueId}:{$season}"),
-            now()->addDays(self::CACHE_TTL_DAYS),
-            function () use ($leagueId, $season): array {
+            $this->cacheKey(sprintf('league:%d:%d', $leagueId, $season)),
+            now()->addDay(),
+            function () use ($leagueId, $season, $leagueName): array {
                 /** @var array<int, array<string, mixed>> $teams */
                 $teams = $this->apiClient->get('/teams', [
                     'league' => $leagueId,
@@ -39,7 +40,7 @@ final class LeagueDeepReadService
                 return [
                     'league' => [
                         'id' => $leagueId,
-                        'name' => 'La Liga',
+                        'name' => $leagueName,
                         'season' => $season,
                     ],
                     'teams' => array_map(
@@ -55,8 +56,8 @@ final class LeagueDeepReadService
         );
     }
 
-    private function cacheKey(string $key): string
+    private function cacheKey(string $suffix): string
     {
-        return "apifootball:" . $key;
+        return self::CACHE_PREFIX . $suffix;
     }
 }

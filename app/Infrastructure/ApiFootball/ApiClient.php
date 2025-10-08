@@ -5,8 +5,10 @@ declare(strict_types=1);
 namespace App\Infrastructure\ApiFootball;
 
 use Illuminate\Http\Client\Factory as HttpFactory;
+use Illuminate\Http\Client\Response;
 use function array_filter;
 use function config;
+use function is_array;
 use function rtrim;
 
 final class ApiClient
@@ -30,7 +32,7 @@ final class ApiClient
      */
     public function get(string $path, array $query = []): array
     {
-        $query = array_filter(
+        $filteredQuery = array_filter(
             $query,
             static fn (mixed $value): bool => $value !== null && $value !== ''
         );
@@ -40,17 +42,30 @@ final class ApiClient
             ->withHeaders([
                 'x-apisports-key' => $this->apiKey,
             ])
-            ->get($this->baseUrl . $path, $query);
+            ->get($this->baseUrl . $path, $filteredQuery);
 
         $response->throw();
 
-        /** @var array<int|string, mixed>|null $payload */
-        $payload = $response->json('response');
+        return $this->extractPayload($response);
+    }
 
-        if ($payload === null) {
+    /**
+     * @return array<int|string, mixed>
+     */
+    private function extractPayload(Response $response): array
+    {
+        $body = $response->json();
+
+        if (! is_array($body)) {
             return [];
         }
 
-        return $payload;
+        $payload = $body['response'] ?? $body;
+
+        if (is_array($payload)) {
+            return $payload;
+        }
+
+        return [];
     }
 }
