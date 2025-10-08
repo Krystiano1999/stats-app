@@ -35,4 +35,9 @@ return [
         ],
     ],
 
+    'apifootball' => [
+        'key' => env('API_FOOTBALL_KEY'),
+        'host' => env('API_FOOTBALL_HOST', 'https://v3.football.api-sports.io'),
+    ],
+
 ];
